@@ -1,0 +1,54 @@
+# Kolibri-1.1 auf DGX Spark (GB10, sm_121): spark-kolibri11:v1 plus FA4 mit Paged KV auf SM120.
+#
+# EXPERIMENT, Stand 29.11.2026. spark-kolibri11:v1 (Dockerfile.kolibri11, vllm 0.33.0
+# + aleph-alpha-inference 2.0.0) scheiterte auf der GB10: vLLMs FA4 konnte auf SM120
+# kein Paged KV. Upstream hat das am 27.11.2026 nachgeholt (Dao-AILab/flash-attention
+# #3060), in vLLM ist es noch nicht angekommen.
+#
+# Dieses Image tauscht vLLMs FA4 (CuTe-DSL, reines Python, erst zur Laufzeit
+# übersetzt) gegen einen lokalen Port: vllm-project/flash-attention 1b32c5ca (der
+# Stand im vLLM-Nightly vom 28.11.) plus patches/fa4-sm120-paged-kv/, also #3060 und
+# sechs Upstream-Vorgänger. vllm bleibt 0.33.0, damit das Plugin auf seiner
+# unterstützten Version läuft. Das Nightly scheidet aus: dort fehlen dem Plugin
+# SlidingWindowSpec und KVCacheSpecRegistry.
+#
+# Zusätzlich:
+#   - vLLMs FA4-Sperre (_is_fa4_supported) um die Familie 120 erweitern;
+#   - eine Zeile im FA-Wrapper von 0.33: _flash_attn_fwd liefert im neueren Stand
+#     fünf Werte statt vier (das Nightly entpackt ebenfalls fünf).
+# Die GPU-Sperre des Plugins hebt schon spark-kolibri11:v1 auf.
+#
+# Geprüft vor dem ersten Modellstart (GB10, in spark-kolibri11:v1 mit eingehängtem Port):
+# Upstream-Tests paged 118/118, fast 193 bestanden + 55 übersprungen wie ohne Port,
+# fwd_config 240/240; die FA4-Aufrufe des Plugins gegen eine PyTorch-Referenz korrekt.
+# Modellstart und Prüflauf mit diesem Image am 29.11.2026 bestanden (Zahlen im Profil).
+#
+# Build (Kontext = vllm/):
+#   docker build -t spark-kolibri11:v2 -f custom/Dockerfile.kolibri11-fa4port .
+
+FROM spark-kolibri11:v1 AS fa4port
+
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY custom/patches/fa4-sm120-paged-kv /patches
+RUN git clone --filter=blob:none --no-checkout https://github.com/vllm-project/flash-attention.git /fa \
+    && cd /fa && git checkout -q 1b32c5caf71f5183248bdeda0855d4669b1d8744 \
+    && git -c user.name=build -c user.email=build@localhost am -q /patches/*.patch \
+    && git log --oneline -9 \
+    && cp -r flash_attn/cute /cute \
+    && find /cute -name '*.py' -exec sed -i 's/\bflash_attn\.cute\b/vllm.vllm_flash_attn.cute/g' {} + \
+    && grep -q 'SM12x paged KV does not support custom score_mod' /cute/interface.py
+
+FROM spark-kolibri11:v1
+
+COPY --from=fa4port /cute /tmp/fa4-port-cute
+RUN d="$(python3 -c 'import vllm, os; print(os.path.join(os.path.dirname(vllm.__file__), "vllm_flash_attn"))')" \
+    && mv "$d/cute" "$d/cute.orig-0.33" \
+    && mv /tmp/fa4-port-cute "$d/cute" \
+    && f="$d/flash_attn_interface.py" \
+    && grep -q 'or current_platform.is_device_capability_family(110)$' "$f" \
+    && sed -i 's/^\( *\)or current_platform.is_device_capability_family(110)$/&\n\1or current_platform.is_device_capability_family(120)/' "$f" \
+    && grep -q '^        out, softmax_lse, _, _ = _flash_attn_fwd($' "$f" \
+    && sed -i 's/^        out, softmax_lse, _, _ = _flash_attn_fwd($/        out, softmax_lse, *_ = _flash_attn_fwd(/' "$f" \
+    && grep -n 'is_device_capability_family(120)\|out, softmax_lse, \*_ = _flash_attn_fwd' "$f" \
+    && echo "FA4-Port eingesetzt"
