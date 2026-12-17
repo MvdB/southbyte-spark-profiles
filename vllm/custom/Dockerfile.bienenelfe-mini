@@ -1,0 +1,55 @@
+# Custom vLLM image für Aleph-Alpha/Bienenelfe-Mini auf DGX Spark (GB10, sm_121).
+#
+# Stand 16.12.2026. Bienenelfe ist der neue Name der Kolibri-Familie: das Plugin
+# führt Kolibri1ForCausalLM und Bienenelfe1ForCausalLM als dieselbe dichte
+# Architektur, Kolibri1_1/Bienenelfe1_1 als die indexierte Sparse-Variante
+# (aleph_alpha_inference/__init__.py, DENSE_ARCHITECTURES).
+#
+# Bienenelfe-Mini ist DICHT (4:1 gleitendes Fenster 513 zu voller Attention,
+# kein indexierter Sparse-Teil). Damit läuft es über denselben Pfad wie
+# Kolibri-1, das auf dem GB10 gemessen ist — nicht über den Sparse-Pfad von
+# Kolibri-1.1, der FA4 mit Paged KV verlangt und dafür den FA4-Port brauchte.
+# Die GPU-Sperre (_require_supported_gpu, nur SM100/SM90) sitzt allein im
+# Sparse-Modell und wird hier deshalb nicht gepatcht.
+#
+# Den Architekturnamen Bienenelfe1ForCausalLM kennt das Plugin erst ab 3.x.
+# 3.1.0 ist die letzte Version für vllm 0.33 (Abhängigkeit >=0.33,<0.34);
+# 4.0.0 verlangt vllm 0.35. Kein Rezept auf recipes.vllm.ai (16.12.2026
+# geprüft), die Modellkarte ist die Quelle.
+#
+# Build (aus vllm/):
+#   docker build -t spark-bienenelfe-mini:v1 -f custom/Dockerfile.bienenelfe-mini .
+
+# Derselbe Digest wie Dockerfile.kolibri11: getestet und lokal schon vorhanden.
+FROM vllm/vllm-openai:v0.33.0@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e
+
+# Plugin mit Abhängigkeiten, vllm und torch auf dem Stand des Images
+# festgehalten — sonst löst pip sie neu auf und zerlegt das Image.
+RUN pip freeze | grep -E '^(vllm|torch)==' > /tmp/fest.txt \
+    && cat /tmp/fest.txt \
+    && pip install --no-cache-dir -c /tmp/fest.txt 'aleph-alpha-inference[cuda]==3.1.0'
+
+RUN python3 -c "\
+import importlib.metadata as md, vllm, torch, transformers; \
+print('vllm', vllm.__version__, '| torch', torch.__version__, '| transformers', transformers.__version__); \
+assert vllm.__version__.startswith('0.33.'), vllm.__version__; \
+print('aleph-alpha-inference', md.version('aleph-alpha-inference'))"
+
+# Registriert das Plugin wirklich? Sein register() fängt Ausnahmen ab und
+# schreibt nur eine Logzeile — deshalb hier prüfen.
+RUN python3 -c "\
+from vllm.plugins import load_general_plugins; \
+load_general_plugins(); \
+from vllm.model_executor.models.registry import ModelRegistry; \
+from vllm.reasoning import ReasoningParserManager; \
+from vllm.tool_parsers import ToolParserManager; \
+assert 'Bienenelfe1ForCausalLM' in ModelRegistry.get_supported_archs(), 'Architektur nicht registriert'; \
+assert ReasoningParserManager.get_reasoning_parser('bienenelfe1'), 'Reasoning-Parser fehlt'; \
+assert ToolParserManager.get_tool_parser('bienenelfe1'), 'Tool-Parser fehlt'; \
+print('bienenelfe1 ok: Architektur, Reasoning-Parser und Tool-Parser registriert')"
+
+# CUDA-Header für die JIT-Kernel des Plugins (wie Dockerfile.kolibri11).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cuda-cccl-13-0 libcusparse-dev-13-0 libcusolver-dev-13-0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -f /usr/local/cuda/include/cusparse.h && echo "CUDA-Header vorhanden"
