@@ -16,13 +16,19 @@
 #
 # Build:
 #   docker build -t spark-granite-switch:v2 -f custom/Dockerfile.granite-switch .
+#   docker build -t spark-granite-switch:v3 --build-arg GRANITE_SWITCH_VERSION=0.1.2 \
+#     -f custom/Dockerfile.granite-switch .
 #
 # v2 = v1 plus der letzte Schritt (Allokator-Cache nach jedem Adapter-Umbau
 # leeren); ohne ihn laedt das 30B auf dem GB10 nicht. Das 8B ist mit v1 gemessen.
+# v3 = v2 mit granite-switch 0.1.2 fuer Granite Switch 4.2 (Shadow-Residual-
+# Adapter und Aktivierungs-Probes, beide erst ab 0.1.2). 0.1.2 erlaubt vLLM bis
+# unter 0.33 bei unveraendertem torch- und transformers-Fenster; v0.30.0 bleibt.
 
 FROM vllm/vllm-openai:v0.30.0
 
-RUN pip install --no-cache-dir --no-deps 'granite-switch==0.1.1'
+ARG GRANITE_SWITCH_VERSION=0.1.1
+RUN pip install --no-cache-dir --no-deps "granite-switch==${GRANITE_SWITCH_VERSION}"
 
 RUN python3 -c "\
 import importlib.metadata as md, vllm, torch, transformers; \
