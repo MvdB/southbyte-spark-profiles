@@ -1,0 +1,15 @@
+# FLUNG 8B (black-forest-labs) auf DGX Spark — transformers-Weg der Modellkarte.
+#
+# Kein vLLM: FlungModel steht in keiner vLLM-Registry (geprüft 05.12.2026 in
+# v0.33.0, nightly 0.34.1rc1 und dem qwen4-Image), recipes.vllm.ai hat kein
+# Rezept. Die Karte testet mit transformers 4.57.6; die Basis spark-qwen3-tts:v1
+# bringt NGC-torch 2.13 und transformers 4.57.3 mit — angehoben auf 4.57.6.
+FROM spark-qwen3-tts:v1
+
+RUN pip install --no-cache-dir "transformers==4.57.6" \
+    && python3 -c "import transformers, torch, fastapi; print('transformers', transformers.__version__, 'torch', torch.__version__)"
+
+COPY flung_server.py /opt/flung/server.py
+ENV HF_HUB_OFFLINE=1 PORT=8000
+EXPOSE 8000
+ENTRYPOINT ["python3", "/opt/flung/server.py"]
